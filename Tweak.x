@@ -121,14 +121,14 @@ static const double kSegment = 5.0; // buffer is stored as small files
             _audio = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:@{
                 AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @44100,
                 AVNumberOfChannelsKey: @2, AVEncoderBitRateKey: @128000}];
-            _mic = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:@{
+            _mic = !RPScreenRecorder.sharedRecorder.microphoneEnabled ? nil : [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:@{
                 AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @44100,
                 AVNumberOfChannelsKey: @1, AVEncoderBitRateKey: @96000}];
             _mic.expectsMediaDataInRealTime = YES;
             _video.expectsMediaDataInRealTime = _audio.expectsMediaDataInRealTime = YES;
             [_writer addInput:_video];
             [_writer addInput:_audio];
-            [_writer addInput:_mic];
+            if (_mic) [_writer addInput:_mic];
             if (![_writer startWriting]) { _writer = nil; return; }
             [_writer startSessionAtSourceTime:t];
             _start = t;
@@ -210,6 +210,7 @@ static const double kSegment = 5.0; // buffer is stored as small files
         }
         cursor = CMTimeAdd(cursor, range.duration);
     }
+    for (AVMutableCompositionTrack *tr in @[a, m]) if (!tr.segments.count) [mix removeTrack:tr];
     double total = CMTimeGetSeconds(cursor);
     if (total <= 0) { [self done:@"Nothing recorded yet"]; return; }
 
@@ -239,7 +240,10 @@ static const double kSegment = 5.0; // buffer is stored as small files
     UIWindowScene *scene = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
         if ([s isKindOfClass:UIWindowScene.class]) scene = (UIWindowScene *)s;
-    if (!scene) return;
+    if (!scene) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (self.enabled) [self setup]; });
+        return;
+    }
     _window = [[QCWindow alloc] initWithWindowScene:scene];
     _window.windowLevel = UIWindowLevelAlert + 1;
     _window.rootViewController = [UIViewController new];
@@ -304,6 +308,17 @@ static const double kSegment = 5.0; // buffer is stored as small files
 }
 @end
 
+// If SpringBoard dies during our work, this file stays behind and the work is skipped next time
+#define QC_GUARD @"/var/mobile/Library/QuickClip.%@.busy"
+static BOOL Begin(NSString *job) {
+    NSString *f = [NSString stringWithFormat:QC_GUARD, job];
+    if ([NSFileManager.defaultManager fileExistsAtPath:f]) return NO;
+    return [NSFileManager.defaultManager createFileAtPath:f contents:nil attributes:nil];
+}
+static void End(NSString *job) {
+    [NSFileManager.defaultManager removeItemAtPath:[NSString stringWithFormat:QC_GUARD, job] error:nil];
+}
+
 // Runs inside SpringBoard: saves finished clips from any app to Photos
 @interface QCSaver : NSObject @end
 @implementation QCSaver {
@@ -325,15 +340,17 @@ static const double kSegment = 5.0; // buffer is stored as small files
             if (![f hasPrefix:@"QCPending-"]) continue;
             NSString *src = [dir stringByAppendingPathComponent:f];
             NSString *copy = [NSTemporaryDirectory() stringByAppendingPathComponent:f];
-            if (_busy[copy]) continue;
+            if (_busy.count) return;
             [fm removeItemAtPath:copy error:nil];
             if (![fm copyItemAtPath:src toPath:copy error:nil]) continue;
+            if (!Begin(@"save")) { [fm removeItemAtPath:copy error:nil]; Post(CFSTR("com.example.quickclip.failed")); return; }
             _busy[copy] = src;
             UISaveVideoAtPathToSavedPhotosAlbum(copy, self, @selector(video:didFinishSavingWithError:contextInfo:), NULL);
         }
     }
 }
 - (void)video:(NSString *)path didFinishSavingWithError:(NSError *)error contextInfo:(void *)info {
+    End(@"save");
     NSFileManager *fm = NSFileManager.defaultManager;
     if (!error && _busy[path]) [fm removeItemAtPath:_busy[path] error:nil];
     [fm removeItemAtPath:path error:nil];
@@ -344,10 +361,11 @@ static const double kSegment = 5.0; // buffer is stored as small files
 
 static void SyncPrefs(void) {
     NSDictionary *p = [NSDictionary dictionaryWithContentsOfFile:QC_PREFS];
-    if (!p) return;
+    if (!p || !Begin(@"sync")) return;
     NSString *root = @"/var/mobile/Containers/Data/Application";
     for (NSString *app in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil])
         [p writeToFile:[NSString stringWithFormat:@"%@/%@/Library/QuickClip.plist", root, app] atomically:YES];
+    End(@"sync");
     Post(CFSTR("com.example.quickclip.synced"));
 }
 
@@ -355,7 +373,7 @@ static void Notified(CFNotificationCenterRef c, void *o, CFStringRef name, const
     NSString *n = (__bridge NSString *)name;
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([n hasSuffix:@"pending"]) [QCSaver.shared scan];
-        else if ([n hasSuffix:@"prefs"]) SyncPrefs();
+        else if ([n hasSuffix:@"prefs"]) { End(@"sync"); End(@"save"); SyncPrefs(); }
         else if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
         else if ([n hasSuffix:@"synced"]) [QuickClip.shared apply];
         else [QuickClip.shared saved:[n hasSuffix:@"saved"]];
@@ -370,7 +388,7 @@ static void Listen(CFStringRef n) {
     if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
         Listen(CFSTR("com.example.quickclip.pending"));
         Listen(CFSTR("com.example.quickclip.prefs"));
-        dispatch_async(dispatch_get_main_queue(), ^{ SyncPrefs(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ SyncPrefs(); });
         return;
     }
     // App Store, sideloaded and TrollStore apps all live here
