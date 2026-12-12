@@ -1,0 +1,9 @@
+Package: com.example.quickclip
+Name: QuickClip
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Floating button that saves the last N seconds of the current app.
+Maintainer: You
+Author: You
+Section: Tweaks
+Depends: mobilesubstrate
