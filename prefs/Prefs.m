@@ -13,6 +13,10 @@
 - (NSURL *)bundleURL;
 @end
 
+@interface PSSpecifier (QuickClip)
+- (void)setValues:(NSArray *)values titles:(NSArray *)titles;
+@end
+
 @interface QCPListController : PSListController
 @end
 
