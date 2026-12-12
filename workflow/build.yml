@@ -1,0 +1,28 @@
+name: Build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  build:
+    runs-on: macos-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ldid make dpkg
+      - run: git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+      - run: THEOS="$HOME/theos" gmake package GO_EASY_ON_ME=1 FINALPACKAGE=1
+      - name: Make Sileo repo
+        run: |
+          mkdir -p public/debs
+          cp packages/*.deb public/debs/
+          cd public
+          dpkg-scanpackages -m debs /dev/null > Packages
+          gzip -9kf Packages
+          printf 'Origin: QuickClip\nLabel: QuickClip\nSuite: stable\nCodename: ios\nArchitectures: iphoneos-arm64\nComponents: main\nDescription: QuickClip repo\n' > Release
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - uses: actions/deploy-pages@v4
