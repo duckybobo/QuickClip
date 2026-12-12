@@ -1,1 +1,0 @@
-{ entry = { bundle = QuickClipPrefs; cell = PSLinkCell; detail = QCPListController; isController = 1; label = QuickClip; }; }
