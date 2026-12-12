@@ -1,7 +1,11 @@
 #import <UIKit/UIKit.h>
 #import <ReplayKit/ReplayKit.h>
 #import <AVFoundation/AVFoundation.h>
-#import <Photos/Photos.h>
+#import <rootless.h>
+
+#define QC_PREFS ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.example.quickclip.plist")
+static NSDictionary *Prefs(void) { return [NSDictionary dictionaryWithContentsOfFile:QC_PREFS]; }
+static void Post(CFStringRef n) { CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), n, NULL, NULL, YES); }
 
 static const double kSegment = 5.0; // buffer is stored as small files
 
@@ -25,7 +29,7 @@ static const double kSegment = 5.0; // buffer is stored as small files
     NSMutableArray<NSURL *> *_segments;
     CMTime _start;
     size_t _w, _h;
-    BOOL _saving, _recording;
+    BOOL _saving, _recording, _awaiting;
     QCWindow *_window;
     UIButton *_button;
 }
@@ -41,12 +45,26 @@ static const double kSegment = 5.0; // buffer is stored as small files
     _q = dispatch_queue_create("quickclip", DISPATCH_QUEUE_SERIAL);
     _finishing = dispatch_group_create();
     _segments = [NSMutableArray new];
-    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"qc_len": @30, @"qc_on": @YES}];
     return self;
 }
 
-- (NSInteger)length { return [[NSUserDefaults standardUserDefaults] integerForKey:@"qc_len"]; }
-- (BOOL)enabled { return [[NSUserDefaults standardUserDefaults] boolForKey:@"qc_on"]; }
+- (NSInteger)length { return [Prefs()[@"length"] integerValue] ?: 30; }
+- (BOOL)enabled {
+    NSDictionary *p = Prefs();
+    if (p[@"enabled"] && ![p[@"enabled"] boolValue]) return NO;
+    return [p[@"apps"][NSBundle.mainBundle.bundleIdentifier ?: @""] boolValue];
+}
+
+- (void)apply {
+    if (self.enabled) { [self setup]; [self start]; } else { [self stop]; }
+    [self refresh];
+}
+
+- (void)saved:(BOOL)ok {
+    if (!_awaiting) return;
+    _awaiting = NO;
+    [self toast:ok ? @"✓ Clip saved to Photos" : @"Photos save failed, kept in app Documents"];
+}
 
 - (NSURL *)tempURL {
     NSString *n = [NSString stringWithFormat:@"qc-%@.mp4", NSUUID.UUID.UUIDString];
@@ -178,31 +196,20 @@ static const double kSegment = 5.0; // buffer is stored as small files
 
     AVAssetExportSession *ex = [AVAssetExportSession exportSessionWithAsset:mix presetName:AVAssetExportPresetHighestQuality];
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *name = [NSString stringWithFormat:@"Clip-%ld.mp4", (long)NSDate.date.timeIntervalSince1970];
-    ex.outputURL = [NSURL fileURLWithPath:[docs stringByAppendingPathComponent:name]];
+    NSString *name = [NSString stringWithFormat:@"QCPending-%ld.mp4", (long)NSDate.date.timeIntervalSince1970];
+    ex.outputURL = [self tempURL];
     ex.outputFileType = AVFileTypeMPEG4;
     double take = MIN(total, (double)len);
     ex.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(total - take, 600), CMTimeMakeWithSeconds(take, 600));
     [ex exportAsynchronouslyWithCompletionHandler:^{
-        if (ex.status != AVAssetExportSessionStatusCompleted) { [self done:@"Clip failed"]; return; }
-        [self saveToPhotos:ex.outputURL seconds:(int)round(take)];
-    }];
-}
-
-- (void)saveToPhotos:(NSURL *)url seconds:(int)secs {
-    NSString *kept = [NSString stringWithFormat:@"Saved %ds to app Documents", secs];
-    // iOS kills an app that asks for Photos without this key
-    if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"]) {
-        [self done:kept]; return;
-    }
-    [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus s) {
-        if (s != PHAuthorizationStatusAuthorized) { [self done:kept]; return; }
-        [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
-            [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
-        } completionHandler:^(BOOL ok, NSError *e) {
-            if (ok) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
-            [self done:ok ? [NSString stringWithFormat:@"✓ Clipped last %ds", secs] : kept];
-        }];
+        // SpringBoard looks for this file name and moves it into Photos
+        NSString *out = [docs stringByAppendingPathComponent:name];
+        if (ex.status != AVAssetExportSessionStatusCompleted ||
+            ![NSFileManager.defaultManager moveItemAtPath:ex.outputURL.path toPath:out error:nil]) {
+            [self done:@"Clip failed"]; return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ self->_awaiting = YES; Post(CFSTR("com.example.quickclip.pending")); });
+        dispatch_async(self->_q, ^{ self->_saving = NO; });
     }];
 }
 
@@ -225,36 +232,18 @@ static const double kSegment = 5.0; // buffer is stored as small files
     _button.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     [_button addTarget:self action:@selector(clip) forControlEvents:UIControlEventTouchUpInside];
     [_button addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
-    [_button addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(menu:)]];
     [_window.rootViewController.view addSubview:_button];
     [self refresh];
 }
 
 - (void)refresh {
+    _window.hidden = !self.enabled;
     _button.backgroundColor = [(_recording ? UIColor.systemRedColor : UIColor.grayColor) colorWithAlphaComponent:0.75];
     [_button setTitle:[NSString stringWithFormat:@"%lds", (long)self.length] forState:UIControlStateNormal];
 }
 
 - (void)drag:(UIPanGestureRecognizer *)g {
     _button.center = [g locationInView:_button.superview];
-}
-
-- (void)menu:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan || _window.rootViewController.presentedViewController) return;
-    UIAlertController *m = [UIAlertController alertControllerWithTitle:@"QuickClip" message:@"Clip length" preferredStyle:UIAlertControllerStyleAlert];
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    for (NSNumber *n in @[@15, @30, @60, @120]) {
-        [m addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ seconds", n] style:UIAlertActionStyleDefault handler:^(id x) {
-            [d setObject:n forKey:@"qc_len"];
-            [self refresh];
-        }]];
-    }
-    [m addAction:[UIAlertAction actionWithTitle:self.enabled ? @"Turn buffer off" : @"Turn buffer on" style:UIAlertActionStyleDestructive handler:^(id x) {
-        [d setBool:!self.enabled forKey:@"qc_on"];
-        self.enabled ? [self start] : [self stop];
-    }]];
-    [m addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [_window.rootViewController presentViewController:m animated:YES completion:nil];
 }
 
 - (void)toast:(NSString *)text {
@@ -280,14 +269,72 @@ static const double kSegment = 5.0; // buffer is stored as small files
 }
 @end
 
+// Runs inside SpringBoard: saves finished clips from any app to Photos
+@interface QCSaver : NSObject @end
+@implementation QCSaver {
+    NSMutableDictionary *_busy;
+}
++ (instancetype)shared {
+    static QCSaver *s; static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [QCSaver new]; s->_busy = [NSMutableDictionary new]; });
+    return s;
+}
+- (void)scan {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = @"/var/mobile/Containers/Data/Application";
+    NSMutableArray *dirs = [NSMutableArray arrayWithObject:@"/var/mobile/Documents"]; // unsandboxed TrollStore apps
+    for (NSString *app in [fm contentsOfDirectoryAtPath:root error:nil])
+        [dirs addObject:[NSString stringWithFormat:@"%@/%@/Documents", root, app]];
+    for (NSString *dir in dirs) {
+        for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![f hasPrefix:@"QCPending-"]) continue;
+            NSString *src = [dir stringByAppendingPathComponent:f];
+            NSString *copy = [NSTemporaryDirectory() stringByAppendingPathComponent:f];
+            if (_busy[copy]) continue;
+            [fm removeItemAtPath:copy error:nil];
+            if (![fm copyItemAtPath:src toPath:copy error:nil]) continue;
+            _busy[copy] = src;
+            UISaveVideoAtPathToSavedPhotosAlbum(copy, self, @selector(video:didFinishSavingWithError:contextInfo:), NULL);
+        }
+    }
+}
+- (void)video:(NSString *)path didFinishSavingWithError:(NSError *)error contextInfo:(void *)info {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!error && _busy[path]) [fm removeItemAtPath:_busy[path] error:nil];
+    [fm removeItemAtPath:path error:nil];
+    [_busy removeObjectForKey:path];
+    Post(error ? CFSTR("com.example.quickclip.failed") : CFSTR("com.example.quickclip.saved"));
+}
+@end
+
+static void Notified(CFNotificationCenterRef c, void *o, CFStringRef name, const void *obj, CFDictionaryRef info) {
+    NSString *n = (__bridge NSString *)name;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([n hasSuffix:@"pending"]) [QCSaver.shared scan];
+        else if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+        else if ([n hasSuffix:@"prefs"]) [QuickClip.shared apply];
+        else [QuickClip.shared saved:[n hasSuffix:@"saved"]];
+    });
+}
+
+static void Listen(CFStringRef n) {
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, Notified, n, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+
 %ctor {
-    // User-installed apps only: skips SpringBoard, system apps and extensions
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
+        Listen(CFSTR("com.example.quickclip.pending"));
+        return;
+    }
+    // App Store, sideloaded and TrollStore apps all live here
     NSString *path = NSBundle.mainBundle.bundlePath;
     if (![path containsString:@"/containers/Bundle/Application/"] || ![path hasSuffix:@".app"]) return;
+    Listen(CFSTR("com.example.quickclip.prefs"));
+    Listen(CFSTR("com.example.quickclip.saved"));
+    Listen(CFSTR("com.example.quickclip.failed"));
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(id n) {
-        [QuickClip.shared setup];
-        [QuickClip.shared start];
+        [QuickClip.shared apply];
     }];
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(id n) {
         [QuickClip.shared stop];
