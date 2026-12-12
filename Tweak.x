@@ -60,7 +60,7 @@ static const double kSegment = 5.0; // buffer is stored as small files
 }
 
 - (void)apply {
-    if (self.enabled) { [self setup]; [self start]; } else { [self stop]; }
+    if (self.enabled) { [self setup]; } else { [self stop]; }
     [self refresh];
 }
 
@@ -172,7 +172,7 @@ static const double kSegment = 5.0; // buffer is stored as small files
 #pragma mark - Saving
 
 - (void)clip {
-    if (!_recording) { [self toast:@"Buffer is off"]; [self start]; return; }
+    if (!_recording) { [self toast:@"Starting recording"]; [self start]; return; }
     NSInteger len = self.length;
     if (!Prefs()[@"haptic"] || [Prefs()[@"haptic"] boolValue])
         [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
