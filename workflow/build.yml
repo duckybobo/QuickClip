@@ -18,6 +18,7 @@ jobs:
         run: |
           mkdir -p public/debs
           cp packages/*.deb public/debs/
+          echo '<h1>QuickClip repo</h1><p>Add this address as a source in Sileo.</p>' > public/index.html
           cd public
           dpkg-scanpackages -m debs /dev/null > Packages
           gzip -9kf Packages
