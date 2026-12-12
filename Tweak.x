@@ -41,13 +41,6 @@
 - (void)attach {
     UIWindow *w = UIApplication.sharedApplication.keyWindow ?: UIApplication.sharedApplication.windows.firstObject;
     if (!w) return;
-    // three-finger hold chooses whether this app uses QuickClip
-    if (!toggle) {
-        toggle = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(toggleApp:)];
-        toggle.numberOfTouchesRequired = 3;
-        toggle.cancelsTouchesInView = NO;
-    }
-    if (toggle.view != w) [w addGestureRecognizer:toggle];
     if (![self chosen]) { button.hidden = YES; return; }
     button.hidden = NO;
     BOOL first = !button;
@@ -64,7 +57,7 @@
     [w bringSubviewToFront:button];
     if (first) [self say:@"QuickClip loaded"];
 }
-- (BOOL)chosen { return [NSUserDefaults.standardUserDefaults boolForKey:@"qc_on"]; }
+- (BOOL)chosen { return YES; } // apps are picked with the injection tweak
 - (void)toggleApp:(UILongPressGestureRecognizer *)h {
     if (h.state != UIGestureRecognizerStateBegan) return;
     BOOL now = ![self chosen];
