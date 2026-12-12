@@ -4,7 +4,11 @@
 #import <rootless.h>
 
 #define QC_PREFS ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.example.quickclip.plist")
-static NSDictionary *Prefs(void) { return [NSDictionary dictionaryWithContentsOfFile:QC_PREFS]; }
+// Sandboxed apps read the copy SpringBoard puts in their own Library folder
+static NSDictionary *Prefs(void) {
+    NSString *local = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/QuickClip.plist"];
+    return [NSDictionary dictionaryWithContentsOfFile:local] ?: [NSDictionary dictionaryWithContentsOfFile:QC_PREFS];
+}
 static void Post(CFStringRef n) { CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), n, NULL, NULL, YES); }
 
 static const double kSegment = 5.0; // buffer is stored as small files
@@ -25,7 +29,7 @@ static const double kSegment = 5.0; // buffer is stored as small files
     dispatch_queue_t _q;
     dispatch_group_t _finishing;
     AVAssetWriter *_writer;
-    AVAssetWriterInput *_video, *_audio;
+    AVAssetWriterInput *_video, *_audio, *_mic;
     NSMutableArray<NSURL *> *_segments;
     CMTime _start;
     size_t _w, _h;
@@ -80,6 +84,7 @@ static const double kSegment = 5.0; // buffer is stored as small files
     if (w.status != AVAssetWriterStatusWriting) return;
     [_video markAsFinished];
     [_audio markAsFinished];
+    [_mic markAsFinished];
     [_segments addObject:w.outputURL];
     dispatch_group_enter(_finishing);
     [w finishWritingWithCompletionHandler:^{ dispatch_group_leave(self->_finishing); }];
@@ -116,9 +121,14 @@ static const double kSegment = 5.0; // buffer is stored as small files
             _audio = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:@{
                 AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @44100,
                 AVNumberOfChannelsKey: @2, AVEncoderBitRateKey: @128000}];
+            _mic = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:@{
+                AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @44100,
+                AVNumberOfChannelsKey: @1, AVEncoderBitRateKey: @96000}];
+            _mic.expectsMediaDataInRealTime = YES;
             _video.expectsMediaDataInRealTime = _audio.expectsMediaDataInRealTime = YES;
             [_writer addInput:_video];
             [_writer addInput:_audio];
+            [_writer addInput:_mic];
             if (![_writer startWriting]) { _writer = nil; return; }
             [_writer startSessionAtSourceTime:t];
             _start = t;
@@ -126,6 +136,8 @@ static const double kSegment = 5.0; // buffer is stored as small files
         if (_video.readyForMoreMediaData) [_video appendSampleBuffer:sample];
     } else if (type == RPSampleBufferTypeAudioApp && _writer && _audio.readyForMoreMediaData) {
         [_audio appendSampleBuffer:sample];
+    } else if (type == RPSampleBufferTypeAudioMic && _writer && _mic.readyForMoreMediaData) {
+        [_mic appendSampleBuffer:sample];
     }
 }
 
@@ -135,7 +147,8 @@ static const double kSegment = 5.0; // buffer is stored as small files
     if (_recording || !self.enabled) return;
     _recording = YES;
     RPScreenRecorder *r = RPScreenRecorder.sharedRecorder;
-    r.microphoneEnabled = NO;
+    r.microphoneEnabled = [Prefs()[@"mic"] boolValue] &&
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] != nil;
     [r startCaptureWithHandler:^(CMSampleBufferRef s, RPSampleBufferType type, NSError *err) {
         if (err || !s) return;
         CFRetain(s);
@@ -161,6 +174,8 @@ static const double kSegment = 5.0; // buffer is stored as small files
 - (void)clip {
     if (!_recording) { [self toast:@"Buffer is off"]; [self start]; return; }
     NSInteger len = self.length;
+    if (!Prefs()[@"haptic"] || [Prefs()[@"haptic"] boolValue])
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     [self toast:@"Clipping…"];
     dispatch_async(_q, ^{
         if (self->_saving) return;
@@ -180,6 +195,7 @@ static const double kSegment = 5.0; // buffer is stored as small files
     AVMutableComposition *mix = [AVMutableComposition composition];
     AVMutableCompositionTrack *v = [mix addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
     AVMutableCompositionTrack *a = [mix addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+    AVMutableCompositionTrack *m = [mix addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
     CMTime cursor = kCMTimeZero;
     for (NSURL *u in files) {
         AVURLAsset *asset = [AVURLAsset assetWithURL:u];
@@ -187,8 +203,11 @@ static const double kSegment = 5.0; // buffer is stored as small files
         if (!sv) continue;
         CMTimeRange range = sv.timeRange;
         [v insertTimeRange:range ofTrack:sv atTime:cursor error:nil];
-        AVAssetTrack *sa = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
-        if (sa) [a insertTimeRange:CMTimeRangeGetIntersection(range, sa.timeRange) ofTrack:sa atTime:cursor error:nil];
+        NSArray *sounds = [asset tracksWithMediaType:AVMediaTypeAudio];
+        for (NSUInteger k = 0; k < sounds.count && k < 2; k++) {
+            AVAssetTrack *sa = sounds[k];
+            [(k ? m : a) insertTimeRange:CMTimeRangeGetIntersection(range, sa.timeRange) ofTrack:sa atTime:cursor error:nil];
+        }
         cursor = CMTimeAdd(cursor, range.duration);
     }
     double total = CMTimeGetSeconds(cursor);
@@ -233,17 +252,33 @@ static const double kSegment = 5.0; // buffer is stored as small files
     [_button addTarget:self action:@selector(clip) forControlEvents:UIControlEventTouchUpInside];
     [_button addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
     [_window.rootViewController.view addSubview:_button];
+    NSString *pos = [NSUserDefaults.standardUserDefaults stringForKey:@"qc_pos"];
+    if (pos) _button.center = CGPointFromString(pos);
     [self refresh];
 }
 
 - (void)refresh {
     _window.hidden = !self.enabled;
-    _button.backgroundColor = [(_recording ? UIColor.systemRedColor : UIColor.grayColor) colorWithAlphaComponent:0.75];
+    CGFloat size = [Prefs()[@"size"] doubleValue] ?: 52;
+    _button.bounds = CGRectMake(0, 0, size, size);
+    _button.layer.cornerRadius = size / 2;
+    _button.alpha = [Prefs()[@"opacity"] doubleValue] ?: 0.75;
+    [self keepOnScreen];
+    _button.backgroundColor = [(_recording ? UIColor.systemRedColor : UIColor.grayColor) colorWithAlphaComponent:1.0];
     [_button setTitle:[NSString stringWithFormat:@"%lds", (long)self.length] forState:UIControlStateNormal];
 }
 
 - (void)drag:(UIPanGestureRecognizer *)g {
     _button.center = [g locationInView:_button.superview];
+    [self keepOnScreen];
+    if (g.state == UIGestureRecognizerStateEnded)
+        [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(_button.center) forKey:@"qc_pos"];
+}
+
+- (void)keepOnScreen {
+    CGSize s = _button.superview.bounds.size;
+    CGFloat r = _button.bounds.size.width / 2;
+    _button.center = CGPointMake(MAX(r, MIN(_button.center.x, s.width - r)), MAX(r, MIN(_button.center.y, s.height - r)));
 }
 
 - (void)toast:(NSString *)text {
@@ -307,12 +342,22 @@ static const double kSegment = 5.0; // buffer is stored as small files
 }
 @end
 
+static void SyncPrefs(void) {
+    NSDictionary *p = [NSDictionary dictionaryWithContentsOfFile:QC_PREFS];
+    if (!p) return;
+    NSString *root = @"/var/mobile/Containers/Data/Application";
+    for (NSString *app in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil])
+        [p writeToFile:[NSString stringWithFormat:@"%@/%@/Library/QuickClip.plist", root, app] atomically:YES];
+    Post(CFSTR("com.example.quickclip.synced"));
+}
+
 static void Notified(CFNotificationCenterRef c, void *o, CFStringRef name, const void *obj, CFDictionaryRef info) {
     NSString *n = (__bridge NSString *)name;
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([n hasSuffix:@"pending"]) [QCSaver.shared scan];
+        else if ([n hasSuffix:@"prefs"]) SyncPrefs();
         else if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-        else if ([n hasSuffix:@"prefs"]) [QuickClip.shared apply];
+        else if ([n hasSuffix:@"synced"]) [QuickClip.shared apply];
         else [QuickClip.shared saved:[n hasSuffix:@"saved"]];
     });
 }
@@ -324,12 +369,14 @@ static void Listen(CFStringRef n) {
 %ctor {
     if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
         Listen(CFSTR("com.example.quickclip.pending"));
+        Listen(CFSTR("com.example.quickclip.prefs"));
+        dispatch_async(dispatch_get_main_queue(), ^{ SyncPrefs(); });
         return;
     }
     // App Store, sideloaded and TrollStore apps all live here
     NSString *path = NSBundle.mainBundle.bundlePath;
     if (![path containsString:@"/containers/Bundle/Application/"] || ![path hasSuffix:@".app"]) return;
-    Listen(CFSTR("com.example.quickclip.prefs"));
+    Listen(CFSTR("com.example.quickclip.synced"));
     Listen(CFSTR("com.example.quickclip.saved"));
     Listen(CFSTR("com.example.quickclip.failed"));
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
